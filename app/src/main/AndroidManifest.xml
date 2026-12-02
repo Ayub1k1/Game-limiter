@@ -3,6 +3,8 @@
 
     <!-- Boshqa ilovalarning o'yin ekanini aniqlash uchun -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <!-- Vivo xizmatni o'chirib qo'ymasligi uchun doimiy bildirishnoma -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
 
     <application
         android:allowBackup="false"

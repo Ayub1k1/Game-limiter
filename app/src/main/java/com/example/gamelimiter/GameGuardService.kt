@@ -1,6 +1,10 @@
 package com.example.gamelimiter
 
 import android.accessibilityservice.AccessibilityService
+import android.app.KeyguardManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.graphics.Color
@@ -18,6 +22,7 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -26,10 +31,18 @@ import android.widget.Toast
 
 class GameGuardService : AccessibilityService() {
 
+    companion object {
+        private const val POLL_MS = 3000L
+        private const val CHANNEL = "guard"
+    }
+
     private val handler = Handler(Looper.getMainLooper())
-    private var inGame = false
-    private var lastTick = 0L
     private val cache = HashMap<String, Boolean>()
+
+    private var fgIsGame = false
+    private var lastPoll = 0L
+    private var lastStatePkg: String? = null
+    private var lastOtherPkg: String? = null
 
     private var overlay: View? = null
     private var promptShowing = false
@@ -43,75 +56,118 @@ class GameGuardService : AccessibilityService() {
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
     // ------------------------------------------------------------------
-    // O'yin vaqtini hisoblash
+    // Xizmat ishga tushishi
     // ------------------------------------------------------------------
 
-    private val tick = object : Runnable {
+    private val poll = object : Runnable {
         override fun run() {
-            if (!inGame) return
-            accumulate()
-            val used = Guard.usedMs(this@GameGuardService)
-            if (used >= Guard.LIMIT_MS) {
-                block()
-                return
-            }
-            val left = Guard.LIMIT_MS - used
-            for (w in Guard.WARN_MIN) {
-                if (left <= w * 60_000L && !Guard.warned(this@GameGuardService, w)) {
-                    Guard.markWarned(this@GameGuardService, w)
-                    toast("Diqqat! O'yin vaqtingizdan $w daqiqa qoldi.")
-                }
-            }
-            handler.postDelayed(this, 5000)
+            try { doPoll() } catch (e: Exception) { }
+            handler.postDelayed(this, POLL_MS)
         }
     }
 
-    /** Oxirgi tekshiruvdan beri o'tgan vaqtni qo'shadi (ekran o'chiq bo'lsa qo'shmaydi) */
-    private fun accumulate() {
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        startKeepAlive()
+        lastPoll = SystemClock.elapsedRealtime()
+        handler.removeCallbacks(poll)
+        handler.post(poll)
+    }
+
+    /** Doimiy bildirishnoma: Vivo xizmatni fonda o'chirib qo'yishini kamaytiradi */
+    private fun startKeepAlive() {
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.createNotificationChannel(
+                NotificationChannel(CHANNEL, "Game Limiter", NotificationManager.IMPORTANCE_MIN)
+            )
+            val n = Notification.Builder(this, CHANNEL)
+                .setContentTitle("Game Limiter ishlayapti")
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setOngoing(true)
+                .build()
+            startForeground(1, n)
+        } catch (e: Exception) {
+            // bildirishnoma chiqmasa ham xizmat ishlayveradi
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Vaqtni hisoblash: har 3 soniyada hozir ochiq ilovani tekshiradi
+    // ------------------------------------------------------------------
+
+    private fun doPoll() {
         val now = SystemClock.elapsedRealtime()
-        val delta = now - lastTick
-        lastTick = now
+        val delta = now - lastPoll
+        lastPoll = now
+
+        val pkg = foregroundPackage()
+        if (pkg != null) {
+            if (pkg == packageName) {
+                fgIsGame = false
+            } else if (!ignorable(pkg)) {
+                fgIsGame = isGame(pkg)
+                lastOtherPkg = pkg
+            }
+        }
+        val other = lastOtherPkg
+        Guard.heartbeat(this, other, other != null && isGame(other))
+
+        if (!fgIsGame) return
+
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        if (pm.isInteractive && delta in 1..60_000) Guard.addMs(this, delta)
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        if (!pm.isInteractive || km.isKeyguardLocked) return
+
+        if (Guard.usedMs(this) >= Guard.LIMIT_MS) {
+            block()
+            return
+        }
+        val used = Guard.addMs(this, delta.coerceIn(0L, 10_000L))
+        if (used >= Guard.LIMIT_MS) {
+            block()
+            return
+        }
+        val left = Guard.LIMIT_MS - used
+        for (w in Guard.WARN_MIN) {
+            if (left <= w * 60_000L && !Guard.warned(this, w)) {
+                Guard.markWarned(this, w)
+                toast("Diqqat! O'yin vaqtingizdan $w daqiqa qoldi.")
+            }
+        }
     }
 
-    private fun stopCounting() {
-        if (inGame) {
-            accumulate()
-            inGame = false
-            handler.removeCallbacks(tick)
-        }
+    /** Hozir ekranda ochiq turgan asosiy ilova (Vivo'ning o'z oynalariga aldanmaydi) */
+    private fun foregroundPackage(): String? {
+        try {
+            val ws = windows
+            if (ws != null) {
+                val w = ws.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isActive }
+                    ?: ws.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isFocused }
+                val p = w?.root?.packageName?.toString()
+                if (p != null) return p
+            }
+        } catch (e: Exception) { }
+        try {
+            val p = rootInActiveWindow?.packageName?.toString()
+            if (p != null) return p
+        } catch (e: Exception) { }
+        return lastStatePkg
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
         val pkg = event.packageName?.toString() ?: return
-        val isState = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        if (pkg == packageName) return
 
-        if (pkg == packageName) {
-            if (isState) stopCounting()
-            return
+        val isState = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        if (isState && !ignorable(pkg)) {
+            lastStatePkg = pkg
+            try { doPoll() } catch (e: Exception) { }   // o'yin ochilishi bilan darhol tekshiramiz
         }
 
         // Dasturni o'chirishdan himoya
         if (isProtectedPackage(pkg)) checkProtection()
-
-        if (!isState || ignorable(pkg)) return
-
-        if (isGame(pkg)) {
-            if (Guard.usedMs(this) >= Guard.LIMIT_MS) {
-                block()
-                return
-            }
-            if (!inGame) {
-                inGame = true
-                lastTick = SystemClock.elapsedRealtime()
-                handler.removeCallbacks(tick)
-                handler.postDelayed(tick, 5000)
-            }
-        } else {
-            stopCounting()
-        }
     }
 
     private fun ignorable(pkg: String) =
@@ -131,10 +187,9 @@ class GameGuardService : AccessibilityService() {
     }
 
     private fun block() {
-        inGame = false
-        handler.removeCallbacks(tick)
+        fgIsGame = false
         performGlobalAction(GLOBAL_ACTION_HOME)
-        showLimitDialog()
+        if (overlay == null) showLimitDialog()
     }
 
     // ------------------------------------------------------------------
@@ -312,7 +367,7 @@ class GameGuardService : AccessibilityService() {
     override fun onInterrupt() {}
 
     override fun onDestroy() {
-        handler.removeCallbacks(tick)
+        handler.removeCallbacks(poll)
         hideOverlay()
         super.onDestroy()
     }

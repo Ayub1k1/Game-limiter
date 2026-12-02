@@ -91,8 +91,8 @@ class MainActivity : Activity() {
     }
 
     private fun renderStatus() {
-        val usedMin = Guard.usedMs(this) / 60_000
-        root.addView(text("Bugun: $usedMin / ${Guard.LIMIT_MIN} daqiqa", 22f))
+        val usedMs = Guard.usedMs(this)
+        root.addView(text("Bugun: ${usedMs / 60_000} daq ${(usedMs / 1000) % 60} son / ${Guard.LIMIT_MIN} daqiqa", 22f))
         root.addView(
             text(
                 if (serviceEnabled()) "Himoya YOQILGAN. O'yin vaqti hisoblanmoqda."
@@ -100,6 +100,22 @@ class MainActivity : Activity() {
                 16f
             )
         )
+        val ago = Guard.beatAgoSec(this)
+        val beat = when {
+            ago < 0 -> "Xizmat hali ishga tushmagan"
+            ago < 15 -> "Xizmat tirik (${ago} soniya oldin tekshirgan)"
+            else -> "Xizmat ${ago} soniya oldin to'xtagan, Vivo o'chirib qo'ygan bo'lishi mumkin"
+        }
+        root.addView(
+            text(
+                "Oxirgi ochilgan ilova: ${Guard.dbgPkg(this)}\nO'yin deb aniqlandi: ${if (Guard.dbgGame(this)) "ha" else "yo'q"}\n$beat",
+                13f
+            )
+        )
+        root.addView(Button(this).apply {
+            text = "Yangilash"
+            setOnClickListener { render() }
+        })
         root.addView(Button(this).apply {
             text = "Himoyani yoqish / sozlash"
             setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }

@@ -50,6 +50,21 @@ object Guard {
         return total
     }
 
+    /** Diagnostika: xizmat tirikligi va oxirgi ko'rilgan ilova */
+    fun heartbeat(c: Context, pkg: String?, game: Boolean) {
+        val e = prefs(c).edit().putLong("beat", System.currentTimeMillis())
+        if (pkg != null) e.putString("dbgPkg", pkg).putBoolean("dbgGame", game)
+        e.apply()
+    }
+
+    fun beatAgoSec(c: Context): Long {
+        val b = prefs(c).getLong("beat", 0L)
+        return if (b == 0L) -1L else (System.currentTimeMillis() - b) / 1000
+    }
+
+    fun dbgPkg(c: Context): String = prefs(c).getString("dbgPkg", "-") ?: "-"
+    fun dbgGame(c: Context): Boolean = prefs(c).getBoolean("dbgGame", false)
+
     fun warned(c: Context, m: Int) = prefs(c).getStringSet("warned", emptySet())!!.contains(m.toString())
 
     fun markWarned(c: Context, m: Int) {
